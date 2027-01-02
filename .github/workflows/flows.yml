@@ -386,42 +386,101 @@ jobs:
             if [ "$(cat qc/flows/build_exit 2>/dev/null || echo 1)" != 0 ]; then
               echo 1 > qc/flows/exit_code; echo 0 > qc/flows/secs; cp qc/flows/build.log qc/flows/drive.log
             else
-              adb -s $S uninstall "$PKG" >/dev/null 2>&1 || true
-              rm -f qc/flows/rec_segments.log qc/flows/timing.log
-              adb -s $S shell 'rm -f /data/local/tmp/qc_flow_*.mp4; touch /data/local/tmp/qc_rec_on'
-              adb -s $S shell settings put system show_touches 1 >/dev/null 2>&1 || true
+              # Every adb call has a timeout: with the emulator gone, a bare adb waits for the device forever and the
+              # job hung for its full hour (PlainInvite, 2027-01-01). A watchdog stops the driver once adb loses the
+              # phone, the app's screenshots are copied out as they are taken (flows_test.dart shot() also writes
+              # them to app_flutter/qc_live_shots), and a device loss leaves the host's evidence in emulator_lost.log.
+              A() { timeout "${AT:-30}" adb -s $S "$@"; }
+              alive() { [ "$(timeout 10 adb -s $S get-state 2>/dev/null | tr -d '\r')" = device ]; }
+              pull_shots() {
+                for f in $(A shell run-as "$PKG" ls app_flutter/qc_live_shots 2>/dev/null | tr -d '\r' | grep -E '^[A-Za-z0-9_.-]+\.png$'); do
+                  [ -s "qc/flows/shots/$f" ] && continue
+                  A exec-out run-as "$PKG" cat "app_flutter/qc_live_shots/$f" > "qc/flows/shots/.$f" 2>/dev/null \
+                    && [ -s "qc/flows/shots/.$f" ] && mv "qc/flows/shots/.$f" "qc/flows/shots/$f"
+                  rm -f "qc/flows/shots/.$f"
+                done
+              }
+              lost_report() {
+                {
+                  echo "== emulator lost: $(date -u +%FT%TZ), $(( $(date +%s) - T0 )) s into the flows"
+                  echo "== adb devices"; timeout 10 adb devices -l
+                  echo "== host memory"; free -m
+                  echo "== emulator processes"; ps -eo pid,rss,etime,stat,args | grep -E '[q]emu-system|[e]mulator' | cut -c1-300
+                  echo "== kernel log (oom, kills, segfaults)"; sudo dmesg -T 2>/dev/null | grep -iE 'oom|killed process|segfault|qemu|emulator|kvm|out of memory' | tail -40
+                  echo "== emulator crash dumps"; find /tmp "$HOME/.android" -maxdepth 5 \( -name '*.dmp' -o -name 'emu-crash*' -o -name '*crash*.db' \) 2>/dev/null | head -20
+                  echo "== screenshots saved before the loss"; ls qc/flows/shots
+                  echo "== last phone log lines"; tail -n 150 qc/flows/logcat.log 2>/dev/null
+                } > qc/flows/emulator_lost.log 2>&1
+                cat qc/flows/emulator_lost.log
+              }
+              killtree() { local c; for c in $(pgrep -P "$1"); do killtree "$c"; done; kill -TERM "$1" 2>/dev/null; }
+              watch_drive() {  # $1 = the driver's subshell: copy new screenshots out; stop the driver once adb lost the phone
+                local miss=0 c
+                while sleep 15; do
+                  if alive; then miss=0; pull_shots; else miss=$((miss+1)); fi
+                  if [ "$miss" -ge 2 ]; then
+                    echo "flows: adb lost $S for 30 s; stopping the test run"; touch qc/flows/.lost
+                    for c in $(pgrep -P "$1"); do killtree "$c"; done
+                    return
+                  fi
+                done
+              }
+              A uninstall "$PKG" >/dev/null 2>&1 || true
+              rm -f qc/flows/rec_segments.log qc/flows/timing.log qc/flows/.lost
+              A shell 'rm -f /data/local/tmp/qc_flow_*.mp4; touch /data/local/tmp/qc_rec_on'
+              A shell settings put system show_touches 1 >/dev/null 2>&1 || true
               ( adb -s $S shell 'i=0; while [ -f /data/local/tmp/qc_rec_on ]; do echo SEG $i; screenrecord --bit-rate 3000000 --time-limit 170 /data/local/tmp/qc_flow_$i.mp4; i=$((i+1)); done' 2>/dev/null \
                 | while read -r tag idx; do [ "$tag" = "SEG" ] && echo "$idx $(date +%s.%3N)" >> qc/flows/rec_segments.log; done ) &
               REC=$!
+              ( timeout 3300 adb -s $S logcat -v time '*:I' > qc/flows/logcat.log 2>&1 ) &
+              LOGC=$!
               T0=$(date +%s)
               # Two attempts, but the second only when the driver never got a single test going (no "+N:" line):
               # right after boot the VM service can vanish on connect ("Service has disappeared", run 46812726305,
               # 2026-12-02) with no app log and no crash. A test that started and failed is never re-run; an app that
-              # dies on launch dies twice and still fails.
+              # dies on launch dies twice and still fails. A lost phone is never retried.
               for ATTEMPT in 1 2; do
-                QC_SHOTS="$PWD/qc/flows/shots" timeout 1500 flutter drive --driver=test_driver/integration_test.dart \
-                  --target=integration_test/flows_test.dart -d $S --keep-app-running \
-                  --use-application-binary=build/app/outputs/flutter-apk/app-debug.apk 2>&1 \
-                  | tee qc/flows/drive.log \
-                  | python3 -u -c 'import re,sys,time; [sys.stdout.write(f"@{time.time():.3f} {l}") or sys.stdout.flush() for l in sys.stdin if re.search(r"\d+:\d\d \+\d+", l)]' > qc/flows/timing.log
-                echo "${PIPESTATUS[0]}" > qc/flows/exit_code
-                if [ "$ATTEMPT" = 2 ] || [ "$(cat qc/flows/exit_code)" = 0 ] || [ -s qc/flows/timing.log ]; then break; fi
+                rm -f qc/flows/exit_code
+                ( QC_SHOTS="$PWD/qc/flows/shots" timeout 1500 flutter drive --driver=test_driver/integration_test.dart \
+                    --target=integration_test/flows_test.dart -d $S --keep-app-running \
+                    --use-application-binary=build/app/outputs/flutter-apk/app-debug.apk 2>&1 \
+                    | tee qc/flows/drive.log \
+                    | python3 -u -c 'import re,sys,time; [sys.stdout.write(f"@{time.time():.3f} {l}") or sys.stdout.flush() for l in sys.stdin if re.search(r"\d+:\d\d \+\d+", l)]' > qc/flows/timing.log
+                  echo "${PIPESTATUS[0]}" > qc/flows/exit_code ) &
+                DRV=$!
+                watch_drive "$DRV" &
+                WD=$!
+                wait "$DRV"
+                kill "$WD" 2>/dev/null; wait "$WD" 2>/dev/null
+                [ -s qc/flows/exit_code ] || echo 1 > qc/flows/exit_code
+                if [ "$ATTEMPT" = 2 ] || [ "$(cat qc/flows/exit_code)" = 0 ] || [ -s qc/flows/timing.log ] || [ -f qc/flows/.lost ] || ! alive; then break; fi
                 echo "flows: driver lost the app before any test started; settling the phone and trying once more"
                 mv qc/flows/drive.log qc/flows/drive_attempt1.log
-                adb -s $S wait-for-device; adb -s $S shell am force-stop "$PKG" >/dev/null 2>&1 || true
-                adb -s $S uninstall "$PKG" >/dev/null 2>&1 || true
+                AT=120 A wait-for-device; A shell am force-stop "$PKG" >/dev/null 2>&1 || true
+                A uninstall "$PKG" >/dev/null 2>&1 || true
                 sleep 20
               done
               echo $(( $(date +%s) - T0 )) > qc/flows/secs
               echo "flows exit $(cat qc/flows/exit_code) in $(cat qc/flows/secs) s"
-              adb -s $S logcat -d -b crash > qc/flows/crash.log 2>&1 || true
-              adb -s $S shell rm -f /data/local/tmp/qc_rec_on; adb -s $S shell pkill -INT screenrecord || true
-              adb -s $S shell settings put system show_touches 0 >/dev/null 2>&1 || true
-              sleep 4; kill $REC 2>/dev/null || true
-              for f in $(adb -s $S shell ls /data/local/tmp/ | tr -d '\r' | grep -E '^qc_flow_[0-9]+\.mp4$'); do adb -s $S pull /data/local/tmp/$f qc/flows/$f >/dev/null 2>&1; done
-              for f in $(adb -s $S shell run-as "$PKG" ls app_flutter/qc_outputs 2>/dev/null | tr -d '\r'); do
-                adb -s $S exec-out run-as "$PKG" cat "app_flutter/qc_outputs/$f" > "qc/flows/outputs/$f"
-              done
+              if [ -f qc/flows/.lost ] || ! alive; then
+                [ "$(cat qc/flows/exit_code)" = 0 ] && echo 1 > qc/flows/exit_code
+                echo "flows: the emulator is gone; keeping the host's evidence and skipping the phone's post-steps"
+                lost_report
+              else
+                pull_shots
+                A logcat -d -b crash > qc/flows/crash.log 2>&1 || true
+                A shell rm -f /data/local/tmp/qc_rec_on; A shell pkill -INT screenrecord || true
+                A shell settings put system show_touches 0 >/dev/null 2>&1 || true
+                sleep 4
+                for f in $(A shell ls /data/local/tmp/ | tr -d '\r' | grep -E '^qc_flow_[0-9]+\.mp4$'); do AT=120 A pull /data/local/tmp/$f qc/flows/$f >/dev/null 2>&1; done
+                for f in $(A shell run-as "$PKG" ls app_flutter/qc_outputs 2>/dev/null | tr -d '\r'); do
+                  A exec-out run-as "$PKG" cat "app_flutter/qc_outputs/$f" > "qc/flows/outputs/$f"
+                done
+              fi
+              kill $REC $LOGC 2>/dev/null || true
+              rm -f qc/flows/.lost
+              if [ "$(cat qc/flows/exit_code)" = 0 ]; then rm -f qc/flows/logcat.log
+              elif [ -f qc/flows/logcat.log ]; then tail -n 4000 qc/flows/logcat.log > qc/flows/logcat.tail && mv qc/flows/logcat.tail qc/flows/logcat.log; fi
             fi
           fi
           if echo ",$STEPS," | grep -q ",spike,"; then
